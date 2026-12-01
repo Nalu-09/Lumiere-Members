@@ -351,23 +351,79 @@
     let currentProfile = null;
     let masterAuthorized = false;
 
-    const masterKeyFromHash = new URLSearchParams(
-      window.location.hash.replace(/^#/, '')
-    ).get('master') || '';
+    
+const AUTH_RETRY_KEY =
+  "lumiereApplicationAuthRetry";
 
-    // LINEログイン前にキーを一時保存
-    if (masterKeyFromHash) {
-      sessionStorage.setItem(
-        'lumiereMasterPendingKey',
-        masterKeyFromHash
-      );
+const MASTER_STORAGE_KEY =
+  "lumiereMasterPendingKey";
+
+let masterApplicationKey = "";
+
+/**
+ * URLからマスターキーを読み取る。
+ * 通常URLとLIFF URLの両方に対応。
+ */
+function readMasterKeyFromUrl() {
+  const directKey = new URLSearchParams(
+    window.location.hash.replace(/^#/, "")
+  ).get("master");
+
+  if (directKey) {
+    return directKey;
+  }
+
+  // LIFFの一次リダイレクトに対応
+  const liffState =
+    new URLSearchParams(
+      window.location.search
+    ).get("liff.state") || "";
+
+  if (liffState) {
+    const hashPosition =
+      liffState.indexOf("#");
+
+    if (hashPosition >= 0) {
+      const stateHash =
+        liffState.slice(hashPosition + 1);
+
+      return new URLSearchParams(
+        stateHash
+      ).get("master") || "";
     }
+  }
 
-    const masterApplicationKey =
-      masterKeyFromHash ||
-      sessionStorage.getItem(
-        'lumiereMasterPendingKey'
-      ) || '';
+  return "";
+}
+
+/**
+ * LINE認証のリダイレクト中も
+ * マスターキーを保持する。
+ */
+function restoreMasterKey() {
+  const urlKey =
+    readMasterKeyFromUrl();
+
+  if (urlKey) {
+    sessionStorage.setItem(
+      MASTER_STORAGE_KEY,
+      urlKey
+    );
+  }
+
+  masterApplicationKey =
+    urlKey ||
+    sessionStorage.getItem(
+      MASTER_STORAGE_KEY
+    ) ||
+    "";
+
+  return masterApplicationKey;
+}
+
+// LIFF初期化前に取得できるキーを保存
+restoreMasterKey();
+
 
     async function verifyMasterAccess() {
       if (!masterApplicationKey) return;
@@ -409,36 +465,144 @@
       );
     }
 
-    async function initLiff() {
-      const status = document.getElementById("status");
+    
+async function initLiff() {
+  const status =
+    document.getElementById("status");
 
-      try {
-        status.textContent = "LIFF初期化中...";
-        await liff.init({ liffId: LIFF_ID });
+  const applyBtn =
+    document.getElementById("applyBtn");
 
-        if (!liff.isLoggedIn()) {
-          status.textContent = "LINEログイン中...";
-          liff.login({
-            redirectUri: window.location.href
-          });
-          return;
-        }
+  // 認証が終わるまで申請不可
+  applyBtn.disabled = true;
 
-        currentProfile = await liff.getProfile();
+  let initialized = false;
 
-        await verifyMasterAccess();
+  try {
+    status.textContent = "LIFF初期化中...";
 
-        status.textContent = "";
-      } catch (e) {
-        status.textContent = e && e.message
-          ? e.message
-          : "ページを開けませんでした。\n時間をおいて再度お試しください。";
+    await liff.init({
+      liffId: LIFF_ID
+    });
 
-        document.getElementById(
-          "applyBtn"
-        ).disabled = true;
+    initialized = true;
+
+    // LIFF初期化後にキーを再取得
+    restoreMasterKey();
+
+    if (!liff.isLoggedIn()) {
+      status.textContent =
+        "LINEログイン中...";
+
+      if (liff.isInClient()) {
+        throw new Error(
+          "LINE認証を確認できませんでした。" +
+          "申請ページを閉じ、LINEから開き直してください。"
+        );
       }
+
+      liff.login({
+        redirectUri: window.location.href
+      });
+
+      return;
     }
+
+    status.textContent =
+      "LINE認証情報を確認中...";
+
+    // LINEプロフィールを取得
+    currentProfile =
+      await liff.getProfile();
+
+    if (
+      !currentProfile ||
+      !currentProfile.userId
+    ) {
+      throw new Error(
+        "LINEユーザー情報を取得できませんでした。"
+      );
+    }
+
+    // マスターURLならパスワードを免除
+    await verifyMasterAccess();
+
+    // 認証成功
+    sessionStorage.removeItem(
+      AUTH_RETRY_KEY
+    );
+
+    status.textContent = "";
+    applyBtn.disabled = false;
+
+  } catch (error) {
+    const message =
+      String(
+        error && error.message
+          ? error.message
+          : error
+      );
+
+    console.error(
+      "LIFF認証エラー:",
+      error
+    );
+
+    // トークン期限切れを判定
+    const tokenExpired =
+      /access.?token.*expir|token.*expir|expired.*token/i
+        .test(message);
+
+    const alreadyRetried =
+      sessionStorage.getItem(
+        AUTH_RETRY_KEY
+      ) === "1";
+
+    // 外部ブラウザの場合のみ
+    // 再ログインを一度だけ試す
+    if (
+      tokenExpired &&
+      initialized &&
+      !liff.isInClient() &&
+      !alreadyRetried
+    ) {
+      sessionStorage.setItem(
+        AUTH_RETRY_KEY,
+        "1"
+      );
+
+      // 再認証中もマスターキーを保持
+      restoreMasterKey();
+
+      status.textContent =
+        "LINE認証を更新しています...";
+
+      liff.logout();
+
+      liff.login({
+        redirectUri: window.location.href
+      });
+
+      return;
+    }
+
+    // LIFFブラウザは自動ログインが原則。
+    // 期限切れ時は開き直しを案内する。
+    if (tokenExpired) {
+      status.textContent =
+        "LINE認証の有効期限が切れました。\n" +
+        "一度このページを閉じ、" +
+        "LINEから申請URLを開き直してください。";
+    } else {
+      status.textContent =
+        message ||
+        "ページを開けませんでした。";
+    }
+
+    applyBtn.disabled = true;
+  }
+}
+
 
     function getValue(id) {
       return document.getElementById(
